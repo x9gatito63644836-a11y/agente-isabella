@@ -1,0 +1,91 @@
+name: Compilar Isabella para Android
+
+on:
+  push:
+    branches: [compilacion-linux]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar proyecto
+        uses: actions/checkout@v4
+
+      - name: Instalar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Preparar Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Instalar herramientas Android
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Compilar Isabella
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=isabellallamadas
+          RAIZ="$GITHUB_WORKSPACE"
+          DIR="$RAIZ/apps/$APP"
+          source "$DIR/app.conf"
+
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK" ]; then
+            echo "Android SDK no encontrado"
+            exit 1
+          fi
+          BT="$SDK/build-tools/34.0.0"
+          ANDROID_JAR="$SDK/platforms/android-34/android.jar"
+          T="$(mktemp -d)"
+          mkdir -p "$T/gen" "$T/clases" "$T/dex" "$DIR/build"
+
+          "$BT/aapt2" compile --dir "$DIR/res" -o "$T/res.zip"
+          "$BT/aapt2" link -o "$T/base.apk" \
+            -I "$ANDROID_JAR" \
+            --manifest "$DIR/AndroidManifest.xml" \
+            -R "$T/res.zip" --java "$T/gen" \
+            --auto-add-overlay --min-sdk-version 34 \
+            --target-sdk-version 34 \
+            --version-code "$(( $(date +%s) / 60 ))" \
+            --version-name "$VERSION_NOMBRE"
+
+          find "$DIR/src" "$T/gen" -name '*.java' > "$T/fuentes.txt"
+
+          javac -encoding UTF-8 -source 8 -target 8 \
+            -Xlint:-options \
+            -bootclasspath "$ANDROID_JAR:$BT/core-lambda-stubs.jar" \
+            -d "$T/clases" @"$T/fuentes.txt"
+
+          (cd "$T/clases" && jar cf "$T/clases.jar" .)
+          "$BT/d8" --release --min-api 34 \
+            --lib "$ANDROID_JAR" --output "$T/dex" "$T/clases.jar"
+          (cd "$T/dex" && zip -q -j "$T/base.apk" classes.dex)
+
+          "$BT/zipalign" -f -p 4 "$T/base.apk" "$T/alineado.apk"
+
+          keytool -genkeypair -keystore "$T/debug.jks" \
+            -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+          "$BT/apksigner" sign --ks "$T/debug.jks" \
+            --ks-key-alias androiddebugkey \
+            --ks-pass pass:android --key-pass pass:android \
+            --out "$DIR/build/$APP.apk" "$T/alineado.apk"
+
+          "$BT/apksigner" verify "$DIR/build/$APP.apk"
+          echo "APK compilado correctamente"
+
+      - name: Guardar APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Isabella-Android
+          path: apps/isabellallamadas/build/isabellallamadas.apk
